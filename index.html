@@ -420,8 +420,12 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
   const BASE_Y = -(3.4 + 0.65 * S); // 地质切块底面（area=6 → -4.99，厚实不显单薄）
   const WATER_Y = 0.0;
 
+  const IS_MOBILE = (
+    /Mobi|Android|iPhone|iPad|iPod/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || '') ||
+    (typeof window !== 'undefined' && Math.min(window.innerWidth || 9999, window.innerHeight || 9999) <= 640)
+  );
   RS.HX = HX; RS.HZ = HZ; RS.RADIUS = RADIUS; RS.RC = RC; RS.BASE_Y = BASE_Y; RS.WATER_Y = WATER_Y;
-  RS.TAU = TAU; RS.SEED = SEEDV; RS.AREA = AREA; RS.SCALE = S;
+  RS.TAU = TAU; RS.SEED = SEEDV; RS.AREA = AREA; RS.SCALE = S; RS.IS_MOBILE = IS_MOBILE;
   window.__SCENE_SEED__ = SEEDV; window.__SCENE_AREA__ = AREA;
 
   /* ------------------------------------------------------------------ 数学 */
@@ -1761,27 +1765,30 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
     top.name = 'valley-top';
     group.add(top);
 
-    // ---------------- 地质切面侧壁 ----------------
+    // ---------------- 地质切面侧壁（严格 2π 闭环法线 + 整数周期 UV，零接缝竖线） ----------------
     const PER_N = 760;
     const per = buildPerimeter(PER_N);
     const ROWS = 18;
-    const wPos = [], wUv = [], wIdx = [];
+    const uReps = Math.max(4, Math.round((per.totalLen || (TAU * RADIUS)) / 25.0));
+    const wPos = [], wNrm = [], wUv = [], wIdx = [];
     for (let i = 0; i <= PER_N; i++) {
       const p = per.pts[i % PER_N];
+      const thAng = (i / PER_N) * TAU;
       const topY = heightAt(p.x, p.z);
       const totalH = Math.max(0.5, topY - BASE_Y);
       for (let r = 0; r <= ROWS; r++) {
         const f = r / ROWS;
         const y = lerp(topY - 0.012, BASE_Y, f);
-        // 轻微自然起伏的切面（不改变圆角轮廓）
-        const bulge = 0.035 * Math.sin(f * Math.PI) + 0.020 * Math.sin(i * 0.19 + f * 9.0) * Math.sin(f * Math.PI);
+        // 严格 2π 周期起伏，首尾 i=0 与 i=PER_N 位置、法线、UV 100% 闭合无接缝
+        const bulge = 0.035 * Math.sin(f * Math.PI) + 0.020 * Math.sin(thAng * 22.0 + f * 9.0) * Math.sin(f * Math.PI);
         wPos.push(p.x + p.nx * bulge, y, p.z + p.nz * bulge);
+        wNrm.push(p.nx, 0, p.nz);
         // 表土与根系层保持真实物理厚度（约 2.2m），深部砾岩/基岩层自然延展到底面，高丘切面不拉伸
         const depthFromTop = Math.max(0, topY - y);
         const vStrata = depthFromTop < 2.2
           ? (depthFromTop / 2.2) * 0.38
           : 0.38 + 0.62 * clamp((depthFromTop - 2.2) / Math.max(0.5, totalH - 2.2), 0, 1);
-        wUv.push(p.arc / 25.0, clamp(vStrata, 0, 1));
+        wUv.push((i / PER_N) * uReps, clamp(vStrata, 0, 1));
       }
     }
     for (let i = 0; i < PER_N; i++) for (let r = 0; r < ROWS; r++) {
@@ -1790,9 +1797,9 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
     }
     const wallGeo = new THREE.BufferGeometry();
     wallGeo.setAttribute('position', new THREE.Float32BufferAttribute(wPos, 3));
+    wallGeo.setAttribute('normal', new THREE.Float32BufferAttribute(wNrm, 3));
     wallGeo.setAttribute('uv', new THREE.Float32BufferAttribute(wUv, 2));
     wallGeo.setIndex(wIdx);
-    wallGeo.computeVertexNormals();
     const wallMat = new THREE.MeshStandardMaterial({
       map: textures.strata, roughness: 0.94, metalness: 0.0,
       normalMap: textures.microNormal, normalScale: new THREE.Vector2(0.35, 0.35),
@@ -3315,7 +3322,8 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
 
     void main() {
       float s = clamp(vS, 0.0, 1.0);
-      float fv = clamp(vFar, 0.0, 1.0);
+      // 手机端适度提早进入丝绒融合态，彻底压制小屏高频颗粒与高光闪点
+      float fv = clamp(${RS.IS_MOBILE ? 'max(vFar, 0.42)' : 'vFar'}, 0.0, 1.0);
       // 叶片不透明：只用 MSAA 抗几何边缘，不用 alpha-to-coverage 抖动（逐帧闪烁/模糊的根源）
 
       vec3 Ng = normalize(vNrm);
@@ -3635,9 +3643,11 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
 
     // (1) 满铺低矮草毯：随面积智能缩放网格步距并适度增宽叶幅，142m 圆形河谷下约 260–290k 草叶，零秃斑且稳态 45–58 fps
     const areaK = Math.max(1, (RS.AREA || 2) / 2);
-    const bladeWidK = Math.pow(areaK, 0.36);
+    const mob = !!RS.IS_MOBILE;
+    // 手机端减密增宽（实例数减至 ~48%、叶宽加宽 1.52×），彻底消灭小屏亚像素草叶噪点与莫尔纹并省电提帧
+    const bladeWidK = Math.pow(areaK, 0.36) * (mob ? 1.52 : 1.0);
     (function placeField() {
-      const cell = 0.385 * Math.pow(areaK, 0.70);
+      const cell = 0.385 * Math.pow(areaK, 0.70) * (mob ? 1.44 : 1.0);
       const x0 = -HX + 0.30, z0 = -HZ + 0.30;
       const nx = Math.ceil((2 * HX - 0.60) / cell), nz = Math.ceil((2 * HZ - 0.60) / cell);
       let placed = 0;
@@ -5450,9 +5460,10 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
         }
       }
 
-      // 叶片数量按外露面积分配，142m 圆形河谷下稳保 45–55+ fps 且树冠依然丰满
-      const leafDensityK = 1.0 / Math.pow(shrubAreaK, 0.58);
-      const leafSizeK = Math.pow(shrubAreaK, 0.21);
+      // 叶片数量按外露面积分配；手机端适当减密 35% 并增宽 1.22×，消除小屏亚像素噪点
+      const mob = !!RS.IS_MOBILE;
+      const leafDensityK = (1.0 / Math.pow(shrubAreaK, 0.58)) * (mob ? 0.65 : 1.0);
+      const leafSizeK = Math.pow(shrubAreaK, 0.21) * (mob ? 1.22 : 1.0);
       const nLeaves = Math.max(isMat ? 140 : 155, Math.round((isMat ? 1300 : 2750) * leafDensityK * Math.pow(R / 1.55, 1.85) * (0.86 + 0.20 * H / Math.max(R, 0.40))));
       for (let k = 0; k < nLeaves; k++) {
         let li;
@@ -16665,8 +16676,9 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
     return mesh;
   }
 
-  // 深化松针、柳丝与阔叶远景饱和度与对比度，防止强环境贴图把远景树冠洗成灰绿色
+  // 深化松针、柳丝与阔叶远景饱和度与对比度，并开启 alphaToCoverage 硬件抗锯齿彻底消除树冠噪点
   function tuneTreeMaterials(group, kind) {
+    const mob = !!RS.IS_MOBILE;
     group.traverse((o) => {
       if (!o.isMesh || !o.material) return;
       const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -16674,16 +16686,30 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
         const m = mats[i];
         const name = (m.name || o.name || '').toLowerCase();
         const isBark = name.indexOf('bark') >= 0 || name.indexOf('trunk') >= 0 || name.indexOf('wood') >= 0;
+        // 镂空树叶开启 WebGL2 MSAA alphaToCoverage 硬件边缘抗锯齿，立竿见影消除手机/远景树冠碎噪点
+        if (!isBark && m.alphaTest && m.alphaTest > 0) {
+          m.alphaToCoverage = true;
+        }
+        if (m.map) {
+          m.map.generateMipmaps = true;
+          m.map.minFilter = THREE.LinearMipmapLinearFilter;
+          m.map.anisotropy = Math.max(m.map.anisotropy || 1, mob ? 8 : 16);
+        }
+        if (m.alphaMap) {
+          m.alphaMap.generateMipmaps = true;
+          m.alphaMap.minFilter = THREE.LinearMipmapLinearFilter;
+        }
         if (kind === 'pine' && !isBark && m.isMeshStandardMaterial) {
           m.color.multiply(new THREE.Color(0.56, 0.76, 0.52));
-          m.envMapIntensity = 0.34;
+          m.envMapIntensity = mob ? 0.28 : 0.34;
           m.roughness = Math.max(m.roughness, 0.86);
         } else if (kind === 'willow' && !isBark && m.isMeshStandardMaterial) {
           m.color.multiply(new THREE.Color(0.84, 0.96, 0.72));
-          m.envMapIntensity = 0.46;
-          m.roughness = Math.max(m.roughness, 0.72);
+          m.envMapIntensity = mob ? 0.38 : 0.46;
+          m.roughness = Math.max(m.roughness, 0.74);
         } else if (!isBark && m.isMeshStandardMaterial) {
-          m.envMapIntensity = Math.min(m.envMapIntensity !== undefined ? m.envMapIntensity : 1.0, 0.52);
+          m.envMapIntensity = Math.min(m.envMapIntensity !== undefined ? m.envMapIntensity : 1.0, mob ? 0.44 : 0.52);
+          if (mob) m.roughness = Math.max(m.roughness, 0.80);
         }
       }
     });
@@ -16982,29 +17008,25 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
   function getSize() {
     return { w: Math.max(320, window.innerWidth), h: Math.max(240, window.innerHeight) };
   }
-  // 是否小屏/手机（竖屏或窄屏）：小屏按原生像素密度做 SSAA，避免草丛/灌木/水面的亚像素噪点与摩尔纹
+  // 是否手机/小屏：统一复用 RS.IS_MOBILE（兼容真实手机 UA 与窄屏视口）
   function isSmallScreen() {
-    return Math.min(window.innerWidth || 9999, window.innerHeight || 9999) < 640 || (window.innerWidth || 9999) < 640;
+    return !!RS.IS_MOBILE || Math.min(window.innerWidth || 9999, window.innerHeight || 9999) <= 640;
   }
   const DPR_EXPLICIT = (() => {
     const p = parseFloat(q.get('dprcap') || '');
     return (Number.isFinite(p) && p > 0) ? clamp(p, 0.5, 3.0) : null;
   })();
   function dprCap() {
-    return DPR_EXPLICIT !== null ? DPR_EXPLICIT : 1.5;
+    return DPR_EXPLICIT !== null ? DPR_EXPLICIT : (isSmallScreen() ? 2.0 : 1.5);
   }
   // 目标渲染倍率：
-  //   桌面宽屏保持 1.5（与验收基线一致）；
-  //   小屏/手机：min(设备 DPR, 2.75) 且保证内部缓冲宽度 ≥ 980px（约 2.5× 于旧 1.5 上限的采样密度），
-  //   实现「原生像素密度 + 轻微超采样」→ 浏览器缩小显示时等价于箱式滤波下采样（SSAA），从根上消除闪点/摩尔纹。
+  //   桌面宽屏保持 ≤ 1.5（省 4K 填充率且锐利）；
+  //   手机端默认 Retina dpr = min(devicePixelRatio, 2.0)（iPhone 390×844 → 780×1688 丝绒细腻，配合草叶增宽与 alphaToCoverage 零莫尔纹）。
   function targetPixelRatio() {
     const dpr = window.devicePixelRatio || 1;
     if (DPR_EXPLICIT !== null) return clamp(Math.min(dpr, DPR_EXPLICIT), 0.5, 3.0);
     if (isSmallScreen()) {
-      // 小屏目标倍率上限 2.25（390 CSS 宽 → 878×1900 ≈ 1.67 MP，采样点为旧 1.5 上限的 2.25 倍）；原生 DPR≥2 时接近点对点/轻微超采样
-      const w = Math.max(320, window.innerWidth || 390);
-      const floorPR = Math.min(2.25, 920 / w);
-      return clamp(Math.max(Math.min(dpr, 2.25), floorPR), 1.35, 2.25);
+      return clamp(Math.min(dpr, 2.0), 1.0, 2.0);
     }
     return clamp(Math.min(dpr, 1.5), 0.75, 2.0);
   }
@@ -17331,8 +17353,8 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
 
     // ---- 相机与控制 ----
     const MIN_DIST = 5.8;
-    const MAX_DIST = Math.max(180, Math.round(175 * WSC));
-    const camera = new THREE.PerspectiveCamera(VIEWS.hero.fov, W0 / H0, 0.1, Math.max(600, Math.round(520 * WSC)));
+    const MAX_DIST = Math.max(180, Math.round(310 * WSC));
+    const camera = new THREE.PerspectiveCamera(VIEWS.hero.fov, W0 / H0, 0.1, Math.max(900, Math.round(680 * WSC)));
     const cur = { theta: 0, elev: 0, dist: 0, fov: 30, target: new THREE.Vector3() };
     const goal = { theta: 0, elev: 0, dist: 0, fov: 30, target: new THREE.Vector3() };
     const controlsState = { theta: 0, elev: 0, dist: 0, fov: 30, target: [0, 0, 0], cruising: false };
@@ -17342,7 +17364,14 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
     let introActive = false;
 
     function responsiveDist(v) {
-      const aspect = Math.max(0.4, camera.aspect);
+      const aspect = Math.max(0.35, camera.aspect);
+      // 竖屏手机（aspect < 0.85）：按水平视场角精准拉远，让整座 142m 圆形沙盘完整居中落在顶印与底诗之间、左右不裁切
+      if (aspect < 0.85 && v.dist > 60) {
+        const halfFovRad = ((v.fov || 29) * Math.PI) / 360;
+        const hTan = Math.tan(halfFovRad) * aspect;
+        const fitDist = (RAD * 1.12) / Math.max(0.08, hTan);
+        return Math.min(MAX_DIST, Math.max(v.dist, fitDist));
+      }
       let k = 1.0;
       if (aspect < 1.55) k = Math.pow(1.55 / aspect, 0.68);
       return v.dist * k;
@@ -17374,7 +17403,8 @@ function(t,e){"object"==typeof exports&&"undefined"!=typeof module?e(exports):"f
       const v = VIEWS[name] || VIEWS.hero;
       currentView = name in VIEWS ? name : 'hero';
       cruising = false; updateButton(btnCruise, false); introActive = false;
-      goal.theta = v.theta; goal.elev = v.elev; goal.dist = responsiveDist(v); goal.fov = v.fov;
+      const portraitBoost = (camera.aspect < 0.85 && currentView === 'hero') ? 0.09 : 0.0;
+      goal.theta = v.theta; goal.elev = v.elev + portraitBoost; goal.dist = responsiveDist(v); goal.fov = v.fov;
       goal.target.set(v.target[0], v.target[1], v.target[2]);
       if (immediate) snapToGoal();
     }
